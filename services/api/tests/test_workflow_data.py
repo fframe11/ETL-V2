@@ -4,6 +4,10 @@ from types import SimpleNamespace
 
 import pandas as pd
 import pytest
+import io
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from app.api.auth import create_session_token
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -78,3 +82,31 @@ def test_partial_overwrite_is_not_advertised_as_a_certified_result(workflow):
     assert workflow_data.completed_workflow() is None
     assert workflow_data.read_completed_layer("/data/active/retail_orders") is None
     assert workflow_data.read_completed_layer("/data/active/../secret") is None
+
+
+@pytest.mark.parametrize("zone,count", [("clean", 2), ("review", 0), ("quarantine", 1)])
+def test_downloads_stream_the_completed_csv_without_reexecuting_the_pipeline(workflow, monkeypatch, zone, count):
+    execute()
+    def unexpected_execution():
+        raise AssertionError("A download must not execute the pipeline")
+    monkeypatch.setattr(whitebox, "_recompute_interactive_state", unexpected_execution)
+    app = FastAPI()
+    app.include_router(whitebox.router)
+    client = TestClient(app)
+    response = client.get(f"/api/v1/whitebox/export-csv/{zone}",
+                          headers={"Authorization": f"Bearer {create_session_token('test-reviewer')}"})
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/csv")
+    assert f"retail_orders_{zone}.csv" in response.headers["content-disposition"]
+    assert len(pd.read_csv(io.BytesIO(response.content))) == count
+    assert not list(workflow.glob("download_*.csv"))
+
+
+def test_download_requires_a_session_and_does_not_export_an_unfinished_result(workflow):
+    app = FastAPI()
+    app.include_router(whitebox.router)
+    client = TestClient(app)
+    assert client.get("/api/v1/whitebox/export-csv/clean").status_code == 401
+    headers = {"Authorization": f"Bearer {create_session_token('test-reviewer')}"}
+    assert client.get("/api/v1/whitebox/export-csv/clean", headers=headers).status_code == 404
+    assert client.get("/api/v1/whitebox/export-csv/unknown", headers=headers).status_code == 400

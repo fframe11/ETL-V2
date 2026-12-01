@@ -19,13 +19,16 @@ import time
 import math
 import logging
 import zipfile
+import shutil
+import tempfile
 from typing import Any, Dict, List, Optional
 from datetime import datetime, timezone
 
 import pandas as pd
 import numpy as np
 from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile, File, Form, Body
-from fastapi.responses import StreamingResponse
+from fastapi.responses import StreamingResponse, FileResponse
+from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field
 
 from .auth import require_session
@@ -2201,33 +2204,26 @@ def update_workflow_state(payload: Dict[str, Any] = Body(default_factory=dict)):
     return _recompute_interactive_state()
 
 
-@router.get("/export-csv/{zone}")
+@router.get("/export-csv/{zone}", dependencies=[Depends(require_session)])
 def export_zone_csv(zone: str):
-    _recompute_interactive_state()
-    ds_name = _WORKFLOW_STATE.get("dataset_name", "dataset") or "dataset"
-    zone_lower = zone.lower()
-    if zone_lower == "clean":
-        fpath = os.path.join(OUTPUT_DIR, "clean_dataset_run.csv")
-        fname = f"{ds_name}_clean.csv"
-        if not os.path.isfile(fpath) and os.path.isfile(CLEAN_DATASET_PATH):
-            fpath = CLEAN_DATASET_PATH
-    elif zone_lower == "review":
-        fpath = os.path.join(OUTPUT_DIR, "review_queue_run.csv")
-        fname = f"{ds_name}_review_queue.csv"
-    else:
-        fpath = os.path.join(OUTPUT_DIR, "quarantine_lake_run.csv")
-        fname = f"{ds_name}_quarantine_log.csv"
-
-    if not os.path.isfile(fpath) or os.path.getsize(fpath) == 0:
-        _recompute_interactive_state()
-
-    if not os.path.isfile(fpath):
-        raise HTTPException(status_code=404, detail="Export file not generated yet")
-    return StreamingResponse(
-        iter_file_chunks(fpath),
-        media_type="text/csv",
-        headers={"Content-Disposition": f"attachment; filename={fname}"}
-    )
+    from .workflow_data import OUTPUT_LOCK, FILES, completed_workflow
+    layer = {"clean": "active", "review": "review", "quarantine": "quarantine"}.get(zone.lower())
+    if layer is None:
+        raise HTTPException(status_code=400, detail="โซนต้องเป็น clean, review หรือ quarantine")
+    # Snapshot only a completed result. A download never reruns the rules or adds history.
+    with OUTPUT_LOCK:
+        completed = completed_workflow()
+        if not completed or completed["name"] != _WORKFLOW_STATE.get("dataset_name"):
+            raise HTTPException(status_code=404, detail="ยังไม่มีผล Pipeline ที่รันเสร็จ กรุณารัน Pipeline ก่อนส่งออก")
+        snapshot = tempfile.NamedTemporaryFile(dir=OUTPUT_DIR, prefix="download_", suffix=".csv", delete=False)
+        try:
+            with snapshot, open(os.path.join(OUTPUT_DIR, FILES[layer]), "rb") as source:
+                shutil.copyfileobj(source, snapshot)
+        except Exception:
+            os.unlink(snapshot.name)
+            raise
+    return FileResponse(snapshot.name, media_type="text/csv", filename=f"{completed['name']}_{zone.lower()}.csv",
+                        background=BackgroundTask(os.unlink, snapshot.name))
 
 
 @router.get("/preview-zone/{zone}")

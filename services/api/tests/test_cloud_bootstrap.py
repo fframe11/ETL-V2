@@ -2,6 +2,7 @@ import asyncio
 from pathlib import Path
 
 from app.api import whitebox, dashboard_data, config
+from app.api.dashboard_compute import apply_filters
 import bootstrap_cloud
 from fakes import FakeES
 
@@ -19,6 +20,10 @@ def test_cloud_seed_runs_the_shipped_10500_rows_and_publishes_its_clean_output(m
     dashboard_data._PROFILE_CACHE.clear()
     frame, profile = dashboard_data.load_active_dataset("retail_orders")
     assert len(frame) == metrics["clean_rows"] == profile["rows"]
+    filtered = apply_filters(frame, {"order_date": {"from": "2026-11-01", "to": "2026-11-30"}},
+                             {column["name"]: column["kind"] for column in profile["columns"]})
+    assert 0 < len(filtered) < len(frame)
+    assert filtered["order_date"].min().month == filtered["order_date"].max().month == 11
 
 
 def test_cloud_restart_preserves_an_existing_reviewers_upload(monkeypatch):
