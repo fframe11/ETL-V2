@@ -4,6 +4,7 @@ export the filtered rows as CSV for the BI team, refine it with follow-up instru
 and save it (ES index sdoqap_dashboards)."""
 import json
 import logging
+import os
 import re
 import uuid
 from datetime import datetime, timezone
@@ -147,9 +148,21 @@ def rank_dashboard_suggestions(payload: RankPayload):
         raise HTTPException(status_code=422, detail=f"AI ตอบคำแนะนำที่ใช้ไม่ได้: {exc}")
 
 
+def _validate_context(context: str):
+    cleaned = (context or "").strip()
+    if len(cleaned) < 5:
+        raise HTTPException(status_code=422, detail="กรุณาระบุความต้องการวิเคราะห์อย่างน้อย 5 ตัวอักษร")
+    if cleaned.replace(" ", "").isdigit():
+        raise HTTPException(status_code=422, detail="ความต้องการวิเคราะห์ต้องมีความหมาย ไม่สามารถระบุเฉพาะตัวเลขล้วนได้")
+    letters = re.findall(r"[a-zA-Z\u0E00-\u0E7F]", cleaned)
+    if len(letters) < 3:
+        raise HTTPException(status_code=422, detail="กรุณาระบุความต้องการวิเคราะห์ที่สื่อความหมายชัดเจน")
+
+
 @router.post("/generate")
 def generate_dashboard(payload: GeneratePayload):
     audience = _audience(payload.audience)
+    _validate_context(payload.context)
     df, profile, metrics = _dataset(payload.table_name)
     result = dashboard_llm.generate_spec(payload.table_name, profile, payload.context.strip(), audience, metrics)
     result["data"] = compute_dashboard(df, result["spec"], profile, metrics=metrics)
@@ -272,18 +285,30 @@ def get_saved_dashboard(dashboard_id: str):
     return _full(_find(get_es_client(), dashboard_id))
 
 
+def _can_manage(existing: dict, user: str) -> bool:
+    owner = existing.get("created_by")
+    admin_user = os.getenv("ADMIN_USERNAME")
+    is_owner = bool(owner) and (user == owner)
+    is_admin = bool(admin_user) and (user == admin_user)
+    return is_owner or is_admin
+
+
 @router.put("/saved/{dashboard_id}")
 def update_saved_dashboard(dashboard_id: str, payload: SavePayload, user: str = Depends(require_session)):
     es = get_es_client()
     existing = _find(es, dashboard_id)
+    if not _can_manage(existing, user):
+        raise HTTPException(status_code=403, detail="ไม่มีสิทธิ์แก้ไขแดชบอร์ดนี้")
     doc = _document(payload, user, dashboard_id, existing.get("created_at"), existing.get("created_by"))
     es.index(index=DASHBOARDS_INDEX, id=dashboard_id, document=doc, refresh="wait_for")
     return _full(doc)
 
 
 @router.delete("/saved/{dashboard_id}")
-def delete_saved_dashboard(dashboard_id: str):
+def delete_saved_dashboard(dashboard_id: str, user: str = Depends(require_session)):
     es = get_es_client()
-    _find(es, dashboard_id)
+    existing = _find(es, dashboard_id)
+    if not _can_manage(existing, user):
+        raise HTTPException(status_code=403, detail="ไม่มีสิทธิ์ลบแดชบอร์ดนี้")
     es.delete(index=DASHBOARDS_INDEX, id=dashboard_id, refresh="wait_for")
     return {"status": "deleted", "id": dashboard_id}

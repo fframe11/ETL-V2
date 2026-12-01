@@ -11,6 +11,7 @@ without requiring an Elasticsearch cluster.
 
 import json
 import logging
+import time
 from typing import Any, Dict, List, Optional
 from datetime import datetime, timezone, timedelta
 

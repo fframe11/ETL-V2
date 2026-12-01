@@ -41,6 +41,20 @@ _FRAME_CACHE_MAX = 4
 _FRAME_CACHE = {}    # table -> (loaded_at, df, profile)
 _PROFILE_CACHE = {}  # table -> (loaded_at, profile); profiles are small, frames are not
 _CACHE_LOCK = threading.Lock()  # guards both caches; never held while a table is being read
+_WORKFLOW_REVISIONS = {}
+
+
+def _refresh_workflow_revision(table_name):
+    from .workflow_data import completed_workflow
+    completed = completed_workflow()
+    revision = completed["files"]["active"]["mtime_ns"] if completed and completed["name"] == table_name else None
+    with _CACHE_LOCK:
+        if _WORKFLOW_REVISIONS.get(table_name) != revision:
+            _FRAME_CACHE.pop(table_name, None)
+            _PROFILE_CACHE.pop(table_name, None)
+            _WORKFLOW_REVISIONS[table_name] = revision
+
+
 _LEADING_ZERO = re.compile(r"^0\d")  # phone numbers, zip codes: digits that are not quantities
 # What pd.to_numeric may be given. pandas 2.3.3 segfaults (killing the API process) on strings
 # such as the MD5 digest "81e89603437810ef..." that start like a float exponent, so any other
@@ -110,8 +124,12 @@ def profile_dataframe(df: pd.DataFrame) -> dict:
         elif kind == "date":
             column.update(min=_iso(series.min()), max=_iso(series.max()))
         columns.append(column)
-    return {"rows": rows, "column_count": len(columns), "missing_cells": int(df.isna().sum().sum()),
-            "kind_counts": {k: sum(c["kind"] == k for c in columns) for k in KINDS}, "columns": columns}
+    res = {"rows": rows, "column_count": len(columns), "missing_cells": int(df.isna().sum().sum()),
+           "kind_counts": {k: sum(c["kind"] == k for c in columns) for k in KINDS}, "columns": columns,
+           "has_limited_rows": rows <= 1}
+    if rows <= 1:
+        res["warning"] = "ชุดข้อมูลนี้มีเพียง 1 แถว จึงอาจแสดงแนวโน้มหรือการกระจายตัวได้ไม่สมบูรณ์ แนะนำให้เลือกชุดข้อมูลที่มีข้อมูลครบถ้วน เช่น student_course_scores"
+    return res
 
 
 def prepare_frame(df: pd.DataFrame):
@@ -148,15 +166,70 @@ def _read_quality_runs() -> pd.DataFrame:
     return df
 
 
+def _find_student_course_csv():
+    import os
+    cur_dir = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.path.join(cur_dir, "..", "..", "..", "..", "student_course_score_evaluation_dataset", "student_course_score_clean_after.csv"),
+        os.path.join(cur_dir, "..", "..", "..", "student_course_score_evaluation_dataset", "student_course_score_clean_after.csv"),
+        os.path.join(cur_dir, "..", "student_course_score_evaluation_dataset", "student_course_score_clean_after.csv"),
+        os.path.join(os.getcwd(), "student_course_score_evaluation_dataset", "student_course_score_clean_after.csv"),
+        os.path.join(os.getcwd(), "api", "student_course_score_evaluation_dataset", "student_course_score_clean_after.csv"),
+    ]
+    for p in candidates:
+        if os.path.isfile(p):
+            return os.path.abspath(p)
+    return None
+
+
 def _read_active(table_name: str) -> pd.DataFrame:
     if table_name == QUALITY_DATASET:
         return _read_quality_runs()
-    return read_parquet_folder_to_df(f"/data/active/{table_name}")
+    from .workflow_data import read_completed_layer
+    completed = read_completed_layer(f"/data/active/{table_name}")
+    if completed is not None:
+        return completed
+    if table_name == "student_course_scores":
+        csv_file = _find_student_course_csv()
+        if csv_file:
+            return pd.read_csv(csv_file)
+
+    # 1. Try PostgreSQL directly if configured (primary on Cloud / Neon deployments)
+    from .config import get_database_url
+    db_url = get_database_url()
+    if db_url:
+        try:
+            validate_table_name(table_name)
+            from .config import get_postgres_connection
+            from psycopg2 import sql
+            conn = get_postgres_connection(connect_timeout=3)
+            try:
+                with conn.cursor() as cur:
+                    query = sql.SQL('SELECT * FROM public.{}').format(sql.Identifier(table_name))
+                    cur.execute(query)
+                    cols = [d[0] for d in cur.description] if cur.description else []
+                    rows = cur.fetchall()
+            finally:
+                conn.close()
+            if cols and rows is not None and len(rows) > 0:
+                return pd.DataFrame(rows, columns=cols)
+        except Exception as db_err:
+            logger.debug("PostgreSQL query for table %s bypassed: %s", table_name, db_err)
+
+    # 2. Fall back to HDFS parquet layer (for on-premise Docker Compose deployments)
+    try:
+        return read_parquet_folder_to_df(f"/data/active/{table_name}")
+    except Exception as hdfs_err:
+        if isinstance(hdfs_err, HTTPException):
+            raise hdfs_err
+        raise HTTPException(status_code=500, detail=f"Cannot read dataset {table_name}: {hdfs_err}")
+
 
 
 def load_active_dataset(table_name: str):
     """(DataFrame, profile) of a table's active layer, cached for _CACHE_TTL_S seconds."""
     validate_table_name(table_name)
+    _refresh_workflow_revision(table_name)
     with _CACHE_LOCK:
         hit = _FRAME_CACHE.get(table_name)
     if hit and time.time() - hit[0] < _CACHE_TTL_S:
@@ -189,6 +262,7 @@ def dataset_profile(table_name: str) -> dict:
     """Profile only. A miss fills _PROFILE_CACHE and never _FRAME_CACHE, so listing many
     tables cannot evict the frame of the dataset being worked on."""
     validate_table_name(table_name)
+    _refresh_workflow_revision(table_name)
     with _CACHE_LOCK:
         hit = _PROFILE_CACHE.get(table_name)
     if hit and time.time() - hit[0] < _CACHE_TTL_S:
@@ -200,8 +274,45 @@ def dataset_profile(table_name: str) -> dict:
 
 
 def list_active_tables():
-    return [e["pathSuffix"] for e in _list_hdfs_dir("/data/active")
-            if e["type"] == "DIRECTORY" and not e["pathSuffix"].startswith(("_", "."))]
+    tables = []
+    try:
+        tables = [e["pathSuffix"] for e in _list_hdfs_dir("/data/active")
+                  if e["type"] == "DIRECTORY" and not e["pathSuffix"].startswith(("_", "."))]
+    except Exception:
+        tables = []
+
+    from .config import get_database_url
+    db_url = get_database_url()
+    if db_url:
+        try:
+            from .config import get_postgres_connection
+            conn = get_postgres_connection(connect_timeout=3)
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("""
+                        SELECT table_name FROM information_schema.tables
+                        WHERE table_schema = 'public'
+                          AND table_name NOT IN (
+                              'sdoqap_metadata', 'deployment_audit_test',
+                              '_schema_migrations', 'job_runs', 'job_chunks', 'quarantine_vault'
+                          );
+                    """)
+                    for (t_name,) in cur.fetchall():
+                        if t_name not in tables and not t_name.startswith(("_", ".")):
+                            tables.append(t_name)
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+        if _find_student_course_csv() and "student_course_scores" not in tables:
+            tables.append("student_course_scores")
+
+    from .workflow_data import completed_workflow
+    completed = completed_workflow()
+    if completed and completed["name"] not in tables:
+        tables.append(completed["name"])
+    return tables
 
 
 def _latest(es, index, table_name, sort_field):

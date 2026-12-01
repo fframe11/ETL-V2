@@ -44,47 +44,124 @@ executor = ThreadPoolExecutor(max_workers=20)
 
 @router.get("/api/v1/services/status")
 def get_services_status():
-    def check_port(host, port):
-        # Check container hostname first (Docker network), fallback to 127.0.0.1 (local dev)
-        for target in [host, "127.0.0.1"]:
+    is_cloud = bool(os.getenv("RENDER") or os.getenv("PORT") or os.getenv("ENVIRONMENT") == "production")
+
+    # This endpoint is public (the login page footer reads it): links must never embed credentials.
+    pg_host = os.getenv("POSTGRES_HOST", "postgres")
+    pg_port = int(os.getenv("POSTGRES_PORT", "5432"))
+    from app.api.config import get_database_url
+    db_url = get_database_url()
+    if db_url:
+        from urllib.parse import urlparse
+        try:
+            parsed = urlparse(db_url)
+            if parsed.hostname:
+                pg_host = parsed.hostname
+            if parsed.port:
+                pg_port = parsed.port
+        except Exception:
+            pass
+
+    services = {
+        "HDFS Namenode": {"host": "namenode", "port": 9870, "url": "http://localhost:9870", "optional": True},
+        "HDFS Datanode": {"host": "datanode", "port": 9864, "url": None, "optional": True},
+        "Elasticsearch": {"host": "elasticsearch", "port": 9200, "url": f"http://localhost:{os.getenv('ES_HOST_PORT', '9200')}", "optional": True},
+        "Kibana": {"host": "kibana", "port": 5601, "url": "http://localhost:5601", "optional": True},
+        "Grafana": {"host": "grafana", "port": 3000, "url": "http://localhost:3002", "optional": True},
+        "n8n Orchestrator": {"host": "n8n", "port": 5678, "url": "http://localhost:5678", "optional": True},
+        "Spark Master": {"host": "spark-master", "port": 8080, "url": "http://localhost:8081", "optional": True},
+        "Spark Worker": {"host": "spark-worker", "port": 8081, "url": None, "optional": True},
+        "Kafka Broker": {"host": "kafka", "port": 9092, "url": None, "optional": True},
+        "Postgres DB": {"host": pg_host, "port": pg_port, "url": None, "optional": False},
+        "REST Ingestion API": {"host": "api", "port": 8000, "url": "http://localhost:8002", "optional": False}
+    }
+
+    def check_service(name, info):
+        # 1. The REST Ingestion API is served directly by this running FastAPI application instance
+        if name == "REST Ingestion API":
+            api_url = "/docs" if is_cloud else info["url"]
+            return {"status": "online", "url": api_url}
+
+        # 2. In cloud environments, optional on-premise components without custom cloud configuration
+        # are accurately designated as not_configured (avoiding misleading offline reports)
+        if info.get("optional") and is_cloud:
+            has_cloud_override = False
+            if name == "Elasticsearch" and os.getenv("ES_HOST"):
+                has_cloud_override = True
+            elif name == "Kafka Broker" and (os.getenv("KAFKA_BOOTSTRAP_SERVERS") or os.getenv("KAFKA_BROKER_URL")):
+                has_cloud_override = True
+
+            if not has_cloud_override:
+                return {"status": "not_configured", "url": info["url"]}
+
+        # 3. Check network connectivity
+        connected = False
+        for target in [info["host"], "127.0.0.1"]:
             try:
                 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 s.settimeout(0.2)
-                s.connect((target, port))
+                s.connect((target, info["port"]))
                 s.close()
-                return "online"
+                connected = True
+                break
             except Exception:
                 continue
-        return "offline"
 
-    # This endpoint is public (the login page footer reads it): links must never embed credentials.
-    services = {
-        "HDFS Namenode": {"host": "namenode", "port": 9870, "url": "http://localhost:9870"},
-        "HDFS Datanode": {"host": "datanode", "port": 9864, "url": None},
-        "Elasticsearch": {"host": "elasticsearch", "port": 9200, "url": f"http://localhost:{os.getenv('ES_HOST_PORT', '9200')}"},
-        "Kibana": {"host": "kibana", "port": 5601, "url": "http://localhost:5601"},
-        "Grafana": {"host": "grafana", "port": 3000, "url": "http://localhost:3002"},
-        "n8n Orchestrator": {"host": "n8n", "port": 5678, "url": "http://localhost:5678"},
-        "Spark Master": {"host": "spark-master", "port": 8080, "url": "http://localhost:8081"},
-        "Spark Worker": {"host": "spark-worker", "port": 8081, "url": None},
-        "Kafka Broker": {"host": "kafka", "port": 9092, "url": None},
-        "Postgres DB": {"host": "postgres", "port": 5432, "url": None},
-        "REST Ingestion API": {"host": "api", "port": 8000, "url": "http://localhost:8002"}
-    }
+        if connected:
+            return {"status": "online", "url": info["url"]}
+
+        # 4. If optional on-premise service cannot resolve hostname in local environment
+        if info.get("optional"):
+            try:
+                socket.gethostbyname(info["host"])
+            except Exception:
+                return {"status": "not_configured", "url": info["url"]}
+
+        return {"status": "offline", "url": info["url"]}
 
     results = {}
-    futures = {name: executor.submit(check_port, info["host"], info["port"]) for name, info in services.items()}
+    futures = {name: executor.submit(check_service, name, info) for name, info in services.items()}
     for name, info in services.items():
         try:
-            status = futures[name].result(timeout=0.5)
+            results[name] = futures[name].result(timeout=0.5)
         except Exception:
-            status = "offline"
-        results[name] = {
-            "status": status,
-            "url": info["url"]
+            fallback = "not_configured" if (is_cloud and info.get("optional")) else "offline"
+            results[name] = {"status": fallback, "url": info["url"]}
+
+    # Check truthful Hybrid Remote Worker status
+    try:
+        from app.api.jobs import get_job_engine
+        worker_health = get_job_engine().get_worker_health()
+        results["Hybrid Remote Worker"] = {
+            "status": worker_health.get("status", "OFFLINE").lower(),
+            "url": None,
+            "note": worker_health.get("message")
         }
+        if worker_health.get("connected"):
+            worker_svcs = worker_health.get("services", {})
+            for svc_key, svc_val in worker_svcs.items():
+                if svc_key == "spark" and svc_val == "online":
+                    results["Spark Master"] = {"status": "online", "url": "spark://127.0.0.1:7077 (Worker)", "note": "Operational via Hybrid Remote Worker"}
+                    results["Spark Worker"] = {"status": "online", "url": None, "note": "Operational via Hybrid Remote Worker"}
+                elif svc_key == "elasticsearch" and svc_val == "online":
+                    results["Elasticsearch"] = {"status": "online", "url": "http://localhost:9200 (Worker)", "note": "Operational via Hybrid Remote Worker"}
+                elif svc_key == "kibana" and svc_val == "online":
+                    results["Kibana"] = {"status": "online", "url": "http://localhost:5601 (Worker)", "note": "Operational via Hybrid Remote Worker"}
+                elif svc_key == "grafana" and svc_val == "online":
+                    results["Grafana"] = {"status": "online", "url": "http://localhost:3000 (Worker)", "note": "Operational via Hybrid Remote Worker"}
+                elif svc_key in ("n8n", "n8n_orchestrator") and svc_val == "online":
+                    results["n8n Orchestrator"] = {"status": "online", "url": "http://localhost:5678 (Worker)", "note": "Operational via Hybrid Remote Worker"}
+                elif svc_key in ("kafka", "kafka_broker") and svc_val == "online":
+                    results["Kafka Broker"] = {"status": "online", "url": "kafka://127.0.0.1:9092 (Worker)", "note": "Operational via Hybrid Remote Worker"}
+                elif svc_key in ("hdfs", "namenode") and svc_val == "online":
+                    results["HDFS Namenode"] = {"status": "online", "url": "http://localhost:9870 (Worker)", "note": "Operational via Hybrid Remote Worker"}
+                elif svc_key == "datanode" and svc_val == "online":
+                    results["HDFS Datanode"] = {"status": "online", "url": "http://localhost:9864 (Worker)", "note": "Operational via Hybrid Remote Worker"}
+    except Exception:
+        pass
 
     return results
+
 
 @router.get("/api/v1/performance/metrics")
 def get_performance_metrics():

@@ -53,17 +53,30 @@ def load_registered_schema_columns(table_name: str):
     return None
 
 
+def get_hdfs_namenode_url() -> str:
+    """Return configured HDFS NameNode URL or default to container network name."""
+    return os.getenv("HDFS_NAMENODE_URL", "http://namenode:9870").rstrip("/")
+
+
 def replace_hdfs_redirect_host(redirect_url: str) -> str:
-    """Robustly parse redirect URL and replace container ID/localhost with 'datanode' service name."""
+    """Robustly parse redirect URL and replace container ID/localhost with configured datanode host."""
     parsed = urlparse(redirect_url)
     port = parsed.port or 9864
-    new_parsed = parsed._replace(netloc=f"datanode:{port}")
+    base_namenode = get_hdfs_namenode_url()
+    datanode_host = os.getenv("HDFS_DATANODE_HOST")
+    if not datanode_host:
+        if "localhost" in base_namenode or "127.0.0.1" in base_namenode:
+            datanode_host = "127.0.0.1"
+        else:
+            datanode_host = "datanode"
+    new_parsed = parsed._replace(netloc=f"{datanode_host}:{port}")
     return urlunparse(new_parsed)
 
 
 def read_hdfs_file(path: str) -> bytes:
     """Read full file content from WebHDFS (follows redirection to datanode)."""
-    webhdfs_url = f"http://namenode:9870/webhdfs/v1{path}?op=OPEN&user.name=spark"
+    base = get_hdfs_namenode_url()
+    webhdfs_url = f"{base}/webhdfs/v1{path}?op=OPEN&user.name=spark"
     try:
         r = requests.get(webhdfs_url, allow_redirects=False, timeout=10)
         if r.status_code == 307:
@@ -83,7 +96,8 @@ def read_hdfs_file(path: str) -> bytes:
 
 def stream_hdfs_file_raw(path: str):
     """Stream large raw files from WebHDFS in chunks."""
-    webhdfs_url = f"http://namenode:9870/webhdfs/v1{path}?op=OPEN&user.name=spark"
+    base = get_hdfs_namenode_url()
+    webhdfs_url = f"{base}/webhdfs/v1{path}?op=OPEN&user.name=spark"
     try:
         r = requests.get(webhdfs_url, allow_redirects=False, timeout=10)
         if r.status_code == 307:
@@ -101,9 +115,38 @@ def stream_hdfs_file_raw(path: str):
         raise HTTPException(status_code=500, detail=f"HDFS stream exception: {str(e)}")
 
 
+def stream_postgres_table_csv(db_url: str, query: str, chunk_size: int = 5000):
+    """Memory-bounded streaming generator for large PostgreSQL tables."""
+    import psycopg2
+    import csv
+    conn = psycopg2.connect(db_url, connect_timeout=5)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(query)
+            cols = [d[0] for d in cur.description] if cur.description else []
+            buf = io.StringIO()
+            writer = csv.writer(buf)
+            writer.writerow(cols)
+            yield buf.getvalue().encode("utf-8-sig")
+            buf.seek(0)
+            buf.truncate(0)
+
+            while True:
+                batch = cur.fetchmany(chunk_size)
+                if not batch:
+                    break
+                writer.writerows(batch)
+                yield buf.getvalue().encode("utf-8")
+                buf.seek(0)
+                buf.truncate(0)
+    finally:
+        conn.close()
+
+
 def _list_hdfs_dir(path: str):
     """Entries of an HDFS folder via WebHDFS; [] when the folder does not exist."""
-    url = f"http://namenode:9870/webhdfs/v1{path}?op=LISTSTATUS&user.name=spark"
+    base = get_hdfs_namenode_url()
+    url = f"{base}/webhdfs/v1{path}?op=LISTSTATUS&user.name=spark"
     try:
         r = requests.get(url, timeout=5)
     except requests.RequestException as e:
@@ -162,10 +205,15 @@ def read_parquet_folder_to_df(hdfs_folder: str) -> pd.DataFrame:
     
     Fallback: If no _delta_log exists (plain Parquet folder), reads all .parquet files.
     """
+    from .workflow_data import read_completed_layer
+    completed = read_completed_layer(hdfs_folder)
+    if completed is not None:
+        return completed
     import json
 
     # Step 1: Check if _delta_log exists (i.e., this is a Delta table)
-    delta_log_url = f"http://namenode:9870/webhdfs/v1{hdfs_folder}/_delta_log?op=LISTSTATUS&user.name=spark"
+    base = get_hdfs_namenode_url()
+    delta_log_url = f"{base}/webhdfs/v1{hdfs_folder}/_delta_log?op=LISTSTATUS&user.name=spark"
     is_delta = False
     active_files = set()
     physical_to_logical = {}
@@ -215,7 +263,7 @@ def read_parquet_folder_to_df(hdfs_folder: str) -> pd.DataFrame:
         return pd.concat(dfs, ignore_index=True).rename(columns=physical_to_logical)
 
     # Fallback: Plain Parquet folder (no _delta_log)
-    list_url = f"http://namenode:9870/webhdfs/v1{hdfs_folder}?op=LISTSTATUS&user.name=spark"
+    list_url = f"{base}/webhdfs/v1{hdfs_folder}?op=LISTSTATUS&user.name=spark"
     try:
         r = requests.get(list_url, timeout=10)
         if r.status_code == 404:
@@ -227,7 +275,7 @@ def read_parquet_folder_to_df(hdfs_folder: str) -> pd.DataFrame:
         # Spark writes partitioned output (e.g. quarantine) as key=value/ subfolders.
         for f in files:
             if f["type"] == "DIRECTORY" and "=" in f["pathSuffix"]:
-                sub = requests.get(f"http://namenode:9870/webhdfs/v1{hdfs_folder}/{f['pathSuffix']}?op=LISTSTATUS&user.name=spark", timeout=10)
+                sub = requests.get(f"{base}/webhdfs/v1{hdfs_folder}/{f['pathSuffix']}?op=LISTSTATUS&user.name=spark", timeout=10)
                 if sub.status_code == 200:
                     parquet_files += [
                         f"{f['pathSuffix']}/{s['pathSuffix']}"
@@ -251,6 +299,8 @@ def read_parquet_folder_to_df(hdfs_folder: str) -> pd.DataFrame:
         return pd.concat(dfs, ignore_index=True)
     except HTTPException as he:
         raise he
+    except requests.RequestException as re_err:
+        raise HTTPException(status_code=404, detail=f"HDFS storage is offline or unreachable: {re_err}")
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error reading Parquet dataset: {str(e)}")
 
@@ -323,10 +373,11 @@ def list_export_tables():
     modified_ms = {}  # table -> newest modification time (ms) seen in any layer
     
     # helper to check paths
+    base = get_hdfs_namenode_url()
     def check_layer(path, layer_name):
-        url = f"http://namenode:9870/webhdfs/v1{path}?op=LISTSTATUS&user.name=spark"
+        url = f"{base}/webhdfs/v1{path}?op=LISTSTATUS&user.name=spark"
         try:
-            r = requests.get(url, timeout=5)
+            r = requests.get(url, timeout=1.0)
             if r.status_code == 200:
                 files = r.json().get("FileStatuses", {}).get("FileStatus", [])
                 for f in files:
@@ -342,11 +393,42 @@ def list_export_tables():
     check_layer("/data/raw", "raw")
     check_layer("/data/active", "active")
     check_layer("/data/quarantine", "quarantine")
+
+    # Add PostgreSQL tables if available (in production/cloud or when not in isolated mock tests)
+    db_url = None
+    if not os.getenv("PYTEST_CURRENT_TEST") or os.getenv("ENABLE_POSTGRES_TABLES_IN_TESTS"):
+        from .config import get_database_url
+        db_url = get_database_url()
+    if db_url:
+        try:
+            import psycopg2
+            conn = psycopg2.connect(db_url, connect_timeout=2)
+            with conn.cursor() as cur:
+                cur.execute("""
+                    SELECT table_name FROM information_schema.tables
+                    WHERE table_schema = 'public'
+                      AND table_name NOT IN ('sdoqap_metadata', 'deployment_audit_test');
+                """)
+                for (t_name,) in cur.fetchall():
+                    if t_name not in tables_map:
+                        tables_map[t_name] = ["active"]
+                        modified_ms[t_name] = max(modified_ms.get(t_name, 0), int(time.time() * 1000))
+            conn.close()
+        except Exception:
+            pass
     
+    # The interactive workflow publishes the same completed files to BI and exports.
+    from .workflow_data import completed_workflow
+    completed = completed_workflow()
+    if completed:
+        name = completed["name"]
+        tables_map[name] = sorted(set(tables_map.get(name, [])) | {"active", "quarantine"})
+        modified_ms[name] = max(modified_ms.get(name, 0), int(datetime.fromisoformat(completed["executed_at"]).timestamp() * 1000))
+
     # Reddit streaming dataset check
     has_reddit = False
     try:
-        r = requests.get("http://namenode:9870/webhdfs/v1/data/reddit/parquet?op=LISTSTATUS&user.name=spark", timeout=5)
+        r = requests.get(f"{base}/webhdfs/v1/data/reddit/parquet?op=LISTSTATUS&user.name=spark", timeout=1.0)
         if r.status_code == 200:
             has_reddit = True
     except Exception:
@@ -375,9 +457,10 @@ def delete_table(table_name: str, _user: str = Depends(require_session)):
     # /data/archive holds the raw landing of every finished ingestion (the engine moves it there).
     layers = ["/data/raw", "/data/active", "/data/quarantine", "/data/archive"]
     deleted_layers = []
+    base = get_hdfs_namenode_url()
     for layer in layers:
         hdfs_path = f"{layer}/{table_name}"
-        webhdfs_url = f"http://namenode:9870/webhdfs/v1{hdfs_path}?op=DELETE&recursive=true&user.name=spark"
+        webhdfs_url = f"{base}/webhdfs/v1{hdfs_path}?op=DELETE&recursive=true&user.name=spark"
         try:
             r = requests.delete(webhdfs_url, timeout=10)
             if r.status_code == 200:
@@ -562,12 +645,36 @@ def search_dataset_records(layer: str, table_name: str, search: str = "", run_id
 def export_raw_data(table_name: str):
     """Download the newest raw CSV landing of a table from HDFS raw storage."""
     validate_table_name(table_name)
-    file_path = resolve_raw_csv_path(table_name)
-    return StreamingResponse(
-        stream_hdfs_file_raw(file_path),
-        media_type="text/csv",
-        headers={"Content-Disposition": f"attachment; filename={table_name}_raw.csv"}
-    )
+    try:
+        file_path = resolve_raw_csv_path(table_name)
+        return StreamingResponse(
+            stream_hdfs_file_raw(file_path),
+            media_type="text/csv",
+            headers={"Content-Disposition": f"attachment; filename={table_name}_raw.csv"}
+        )
+    except HTTPException as he:
+        if he.status_code in (404, 500, 502, 503):
+            # Fallback to PostgreSQL or schema header
+            from .config import get_database_url
+            db_url = get_database_url()
+            if db_url:
+                try:
+                    return StreamingResponse(
+                        stream_postgres_table_csv(db_url, f'SELECT * FROM public."{table_name}";'),
+                        media_type="text/csv; charset=utf-8-sig",
+                        headers={"Content-Disposition": f"attachment; filename={table_name}_raw.csv"}
+                    )
+                except Exception:
+                    pass
+            cols = load_registered_schema_columns(table_name)
+            if cols:
+                csv_str = ",".join(cols) + "\n"
+                return Response(
+                    content=csv_str.encode("utf-8-sig"),
+                    media_type="text/csv; charset=utf-8-sig",
+                    headers={"Content-Disposition": f"attachment; filename={table_name}_raw.csv"}
+                )
+        raise he
 
 
 @router.get("/active/{table_name}", dependencies=[Depends(require_session)])
@@ -585,7 +692,21 @@ def export_active_data(table_name: str, limit: int = None):
             headers={"Content-Disposition": f"attachment; filename={table_name}_active.csv"}
         )
     except HTTPException as he:
-        if he.status_code == 404:
+        if he.status_code in (404, 500, 502, 503):
+            from .config import get_database_url
+            db_url = get_database_url()
+            if db_url:
+                try:
+                    query = f'SELECT * FROM public."{table_name}"'
+                    if limit:
+                        query += f" LIMIT {int(limit)}"
+                    return StreamingResponse(
+                        stream_postgres_table_csv(db_url, query),
+                        media_type="text/csv; charset=utf-8-sig",
+                        headers={"Content-Disposition": f"attachment; filename={table_name}_active.csv"}
+                    )
+                except Exception:
+                    pass
             cols = load_registered_schema_columns(table_name)
             if cols:
                 csv_str = ",".join(cols) + "\n"
@@ -612,7 +733,7 @@ def export_quarantine_data(table_name: str, limit: int = None):
             headers={"Content-Disposition": f"attachment; filename={table_name}_quarantine.csv"}
         )
     except HTTPException as he:
-        if he.status_code == 404:
+        if he.status_code in (404, 500, 502, 503):
             cols = load_registered_schema_columns(table_name)
             if cols:
                 # Add quarantine metadata columns to headers

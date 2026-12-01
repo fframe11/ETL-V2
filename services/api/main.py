@@ -34,8 +34,8 @@ from app.api.semantic import router as semantic_router
 from app.api.jobs import router as jobs_router
 
 app = FastAPI(
-    title="DataServe Serving API",
-    description="Serving Layer API for DataServe Observability and Quality Assurance Platform",
+    title="SDOQAP Serving API",
+    description="Serving Layer API for Scalable Data Observability and Quality Assurance Platform",
     version="1.0.0"
 )
 
@@ -66,12 +66,12 @@ logging.basicConfig(level=log_level)
 
 ELASTICSEARCH_URL = get_elasticsearch_url()
 
-# Rate limiting – 100 requests per minute per IP (adjust as needed)
+# Authenticated sessions have separate quotas even when a hosting proxy shares an IP.
 from slowapi import Limiter, _rate_limit_exceeded_handler
-from slowapi.util import get_remote_address
+from app.api.request_limits import rate_limit_identity
 from slowapi.middleware import SlowAPIMiddleware
 
-limiter = Limiter(key_func=get_remote_address, default_limits=["100/minute"])
+limiter = Limiter(key_func=rate_limit_identity, default_limits=["100/minute"])
 app.state.limiter = limiter
 app.add_exception_handler(429, _rate_limit_exceeded_handler)
 app.add_middleware(SlowAPIMiddleware)
@@ -79,7 +79,7 @@ app.add_middleware(SlowAPIMiddleware)
 # Liveness probe (process is up and responding)
 @app.get("/live", tags=["Health"])
 def liveness() -> dict:
-    return {"status": "alive", "service": "DataServe API Serving Layer"}
+    return {"status": "alive", "service": "SDOQAP API Serving Layer"}
 
 # Readiness probe (mandatory dependencies operational)
 @app.get("/ready", tags=["Health"])
@@ -170,6 +170,13 @@ app.include_router(dashboards_router)
 app.include_router(semantic_router)
 app.include_router(jobs_router)
 
+
+@app.on_event("startup")
+async def initialize_configured_demo():
+    if os.getenv("DATASERVE_DEMO_BOOTSTRAP", "false").lower() == "true":
+        from bootstrap_cloud import initialize_demo
+        await initialize_demo()
+
 def configure_elasticsearch_startup():
     """Evaluates runtime environment and configures truthful logging and security checks
     for Elasticsearch and PostgreSQL Metadata Fallback modes:
@@ -184,7 +191,7 @@ def configure_elasticsearch_startup():
     from app.api.auth import is_production_environment
     from app.api.config import get_database_url
 
-    logger = logging.getLogger("dataserve.startup")
+    logger = logging.getLogger("sdoqap.startup")
     is_prod = is_production_environment()
     has_postgres = bool(get_database_url())
 
@@ -261,7 +268,7 @@ configure_elasticsearch_startup()
 def read_portal():
     return {
         "status": "healthy",
-        "service": "DataServe API Serving Layer",
+        "service": "SDOQAP API Serving Layer",
         "documentation": "/docs"
     }
 

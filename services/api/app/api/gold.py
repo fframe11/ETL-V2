@@ -1,10 +1,12 @@
 import os
+import logging
 from datetime import datetime, timedelta, timezone
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 
 from .config import get_es_client
 from .auth import require_session
 
+logger = logging.getLogger(__name__)
 router = APIRouter(tags=["gold"])
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -150,11 +152,24 @@ def get_gold_schema_drift_history(days: int = 30):
 @router.post("/api/v1/gold/rebuild")
 def trigger_gold_rebuild(_user: str = Depends(require_session)):
     """Trigger an async Gold Layer rebuild by calling the Spark Trigger Daemon."""
-    import requests, threading
+    import requests, threading, socket
+    spark_host = os.getenv("SPARK_MASTER_HOST", "spark-master")
+    spark_port = 8099
+
+    # Fast connectivity probe to prevent false-positive success when Spark is offline
+    try:
+        with socket.create_connection((spark_host, spark_port), timeout=1.5):
+            pass
+    except Exception as e:
+        logger.warning("Spark Trigger Daemon probe failed: %s", type(e).__name__)
+        raise HTTPException(
+            status_code=503,
+            detail="Spark Trigger Daemon is unreachable. Gold Layer rebuild requires an active Spark cluster."
+        )
+
     def run_gold():
-        spark_host = os.getenv("SPARK_MASTER_HOST", "spark-master")
         try:
-            res = requests.post(f"http://{spark_host}:8099/gold/rebuild", timeout=5)
+            res = requests.post(f"http://{spark_host}:{spark_port}/gold/rebuild", timeout=5)
             if res.status_code == 200:
                 print("[GOLD REBUILD] Successfully triggered rebuild on Spark Trigger Daemon.")
             else:

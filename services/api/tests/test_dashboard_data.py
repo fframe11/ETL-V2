@@ -249,3 +249,41 @@ def test_prepare_frame_keeps_digest_column_as_text():
     kinds = {c["name"]: c["kind"] for c in profile["columns"]}
     assert kinds["n"] == "numeric" and kinds["row_hash"] != "numeric"
     assert df["row_hash"].tolist() == frame["row_hash"].tolist()
+
+
+def test_list_active_tables_survives_hdfs_down(monkeypatch):
+    def fake_hdfs(path):
+        raise HTTPException(status_code=503, detail="HDFS namenode is unreachable")
+
+    monkeypatch.setattr(dashboard_data, "_list_hdfs_dir", fake_hdfs)
+    monkeypatch.setattr("app.api.config.get_database_url", lambda: None)
+    assert dashboard_data.list_active_tables() == []
+
+
+def test_read_active_raises_when_hdfs_and_db_both_unavailable(monkeypatch):
+    def fake_read(path):
+        raise HTTPException(status_code=503, detail="HDFS down")
+
+    monkeypatch.setattr(dashboard_data, "read_parquet_folder_to_df", fake_read)
+    monkeypatch.setattr("app.api.config.get_database_url", lambda: None)
+    with pytest.raises(HTTPException) as exc_info:
+        dashboard_data._read_active("sales_records")
+    assert exc_info.value.status_code == 503
+
+
+def test_one_row_dataset_profile_has_warning():
+    df = pd.DataFrame({"order_id": [1], "amount": [100.0], "country": ["TH"]})
+    _, profile = dashboard_data.prepare_frame(df)
+    assert profile["rows"] == 1
+    assert profile["has_limited_rows"] is True
+    assert "มีเพียง 1 แถว" in profile["warning"]
+
+
+def test_read_active_student_course_scores(monkeypatch, tmp_path):
+    source = tmp_path / "student_course_score_clean_after.csv"
+    expected = pd.DataFrame({"score": [80, 90], "course": ["Python", "SQL"]})
+    expected.to_csv(source, index=False)
+    monkeypatch.setattr(dashboard_data, "_find_student_course_csv", lambda: str(source))
+    df = dashboard_data._read_active("student_course_scores")
+    pd.testing.assert_frame_equal(df, expected)
+

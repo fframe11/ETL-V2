@@ -1,0 +1,61 @@
+product_id,product_name,product_category,unit_price,unit_cost,currency
+PRD-0001,Office Supplies Item 01,Office Supplies,120.00,74.40,THB
+PRD-0002,Electronics Item 02,Electronics,1490.00,923.80,THB
+PRD-0003,Furniture Item 03,Furniture,2500.00,1550.00,THB
+PRD-0004,Home & Living Item 04,Home & Living,350.00,217.00,THB
+PRD-0005,Sports Item 05,Sports,890.00,551.80,THB
+PRD-0006,Personal Care Item 06,Personal Care,190.00,117.80,THB
+PRD-0007,Office Supplies Item 07,Office Supplies,145.00,89.90,THB
+PRD-0008,Electronics Item 08,Electronics,1515.00,939.30,THB
+PRD-0009,Furniture Item 09,Furniture,2525.00,1565.50,THB
+PRD-0010,Home & Living Item 10,Home & Living,375.00,232.50,THB
+PRD-0011,Sports Item 11,Sports,915.00,567.30,THB
+PRD-0012,Personal Care Item 12,Personal Care,215.00,133.30,THB
+PRD-0013,Office Supplies Item 13,Office Supplies,170.00,105.40,THB
+PRD-0014,Electronics Item 14,Electronics,1540.00,954.80,THB
+PRD-0015,Furniture Item 15,Furniture,2550.00,1581.00,THB
+PRD-0016,Home & Living Item 16,Home & Living,400.00,248.00,THB
+PRD-0017,Sports Item 17,Sports,940.00,582.80,THB
+PRD-0018,Personal Care Item 18,Personal Care,240.00,148.80,THB
+PRD-0019,Office Supplies Item 19,Office Supplies,195.00,120.90,THB
+PRD-0020,Electronics Item 20,Electronics,1565.00,970.30,THB
+PRD-0021,Furniture Item 21,Furniture,2575.00,1596.50,THB
+PRD-0022,Home & Living Item 22,Home & Living,425.00,263.50,THB
+PRD-0023,Sports Item 23,Sports,965.00,598.30,THB
+PRD-0024,Personal Care Item 24,Personal Care,265.00,164.30,THB
+PRD-0025,Office Supplies Item 25,Office Supplies,220.00,136.40,THB
+PRD-0026,Electronics Item 26,Electronics,1590.00,985.80,THB
+PRD-0027,Furniture Item 27,Furniture,2600.00,1612.00,THB
+PRD-0028,Home & Living Item 28,Home & Living,450.00,279.00,THB
+PRD-0029,Sports Item 29,Sports,990.00,613.80,THB
+PRD-0030,Personal Care Item 30,Personal Care,290.00,179.80,THB
+PRD-0031,Office Supplies Item 31,Office Supplies,245.00,151.90,THB
+PRD-0032,Electronics Item 32,Electronics,1615.00,1001.30,THB
+PRD-0033,Furniture Item 33,Furniture,2625.00,1627.50,THB
+PRD-0034,Home & Living Item 34,Home & Living,475.00,294.50,THB
+PRD-0035,Sports Item 35,Sports,1015.00,629.30,THB
+PRD-0036,Personal Care Item 36,Personal Care,315.00,195.30,THB
+PRD-0037,Office Supplies Item 37,Office Supplies,270.00,167.40,THB
+PRD-0038,Electronics Item 38,Electronics,1640.00,1016.80,THB
+PRD-0039,Furniture Item 39,Furniture,2650.00,1643.00,THB
+PRD-0040,Home & Living Item 40,Home & Living,500.00,310.00,THB
+PRD-0041,Sports Item 41,Sports,1040.00,644.80,THB
+PRD-0042,Personal Care Item 42,Personal Care,340.00,210.80,THB
+PRD-0043,Office Supplies Item 43,Office Supplies,295.00,182.90,THB
+PRD-0044,Electronics Item 44,Electronics,1665.00,1032.30,THB
+PRD-0045,Furniture Item 45,Furniture,2675.00,1658.50,THB
+PRD-0046,Home & Living Item 46,Home & Living,525.00,325.50,THB
+PRD-0047,Sports Item 47,Sports,1065.00,660.30,THB
+PRD-0048,Personal Care Item 48,Personal Care,365.00,226.30,THB
+PRD-0049,Office Supplies Item 49,Office Supplies,320.00,198.40,THB
+PRD-0050,Electronics Item 50,Electronics,1690.00,1047.80,THB
+PRD-0051,Furniture Item 51,Furniture,2700.00,1674.00,THB
+PRD-0052,Home & Living Item 52,Home & Living,550.00,341.00,THB
+PRD-0053,Sports Item 53,Sports,1090.00,675.80,THB
+PRD-0054,Personal Care Item 54,Personal Care,390.00,241.80,THB
+PRD-0055,Office Supplies Item 55,Office Supplies,345.00,213.90,THB
+PRD-0056,Electronics Item 56,Electronics,1715.00,1063.30,THB
+PRD-0057,Furniture Item 57,Furniture,2725.00,1689.50,THB
+PRD-0058,Home & Living Item 58,Home & Living,575.00,356.50,THB
+PRD-0059,Sports Item 59,Sports,1115.00,691.30,THB
+PRD-0060,Personal Care Item 60,Personal Care,415.00,257.30,THB

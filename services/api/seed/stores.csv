@@ -1,0 +1,13 @@
+store_id,store_name,province,region,country
+STO-001,Demo Store 01,Bangkok,Central,Thailand
+STO-002,Demo Store 02,Nonthaburi,Central,Thailand
+STO-003,Demo Store 03,Pathum Thani,Central,Thailand
+STO-004,Demo Store 04,Chiang Mai,North,Thailand
+STO-005,Demo Store 05,Chiang Rai,North,Thailand
+STO-006,Demo Store 06,Phitsanulok,North,Thailand
+STO-007,Demo Store 07,Khon Kaen,Northeast,Thailand
+STO-008,Demo Store 08,Udon Thani,Northeast,Thailand
+STO-009,Demo Store 09,Nakhon Ratchasima,Northeast,Thailand
+STO-010,Demo Store 10,Phuket,South,Thailand
+STO-011,Demo Store 11,Songkhla,South,Thailand
+STO-012,Demo Store 12,Surat Thani,South,Thailand

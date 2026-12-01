@@ -95,3 +95,14 @@ def test_gold_metric_export_stays_open(monkeypatch):
     monkeypatch.setattr(data_export, "get_es", lambda: NoIndexES())
     r = client(logged_in=False).get("/api/v1/export/gold/daily-quality")
     assert r.status_code == 404  # reached the handler, not refused with 401
+
+
+def test_row_level_routes_work_with_bearer_token(backend):
+    app = FastAPI()
+    app.include_router(data_export.router)
+    token = create_session_token("tester")
+    c = TestClient(app)
+    r = c.get("/api/v1/export/preview/raw/scores", headers={"Authorization": f"Bearer {token}"})
+    assert r.status_code == 200
+    assert "email" in r.text
+

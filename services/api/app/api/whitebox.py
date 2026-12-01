@@ -1029,6 +1029,17 @@ def _execute_pipeline_chunked(source: Any, payload: ExecuteRulesPayload, start_t
 
 @router.post("/execute", dependencies=[Depends(require_session)])
 def execute_pipeline(payload: ExecuteRulesPayload):
+    from .workflow_data import OUTPUT_LOCK, publish_completed_workflow
+    with OUTPUT_LOCK:
+        result = _execute_pipeline_impl(payload)
+        if payload.persist_outputs:
+            profile = _LATEST_PROFILING.get(result["dataset_name"], {})
+            publish_completed_workflow({**result, "schema": profile.get("schema", {}),
+                                        "primary_key": profile.get("duplicate_analysis", {}).get("tested_composite_key")}, OUTPUT_DIR)
+        return result
+
+
+def _execute_pipeline_impl(payload: ExecuteRulesPayload):
     """
     Executes the Semi-Automated Transformation & 3-Way Segregation:
     - Clean: Valid records

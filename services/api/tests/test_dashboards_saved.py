@@ -34,10 +34,10 @@ def es(monkeypatch):
     return fake
 
 
-def client(logged_in=True):
+def client(user="tester", logged_in=True):
     app = FastAPI()
     app.include_router(dashboards.router)
-    cookies = {SESSION_COOKIE_NAME: create_session_token("tester")} if logged_in else None
+    cookies = {SESSION_COOKIE_NAME: create_session_token(user)} if logged_in else None
     return TestClient(app, cookies=cookies)
 
 
@@ -45,6 +45,9 @@ def test_saved_routes_need_a_login(es):
     c = client(logged_in=False)
     assert c.get(BASE).status_code == 401
     assert c.post(BASE, json=BODY).status_code == 401
+    del_res = c.delete(f"{BASE}/{'a' * 32}")
+    assert del_res.status_code == 401
+    assert del_res.json() == {"detail": "Not authenticated. Please log in."}
 
 
 def test_save_then_open_returns_the_validated_spec_and_the_request(es):
@@ -101,3 +104,160 @@ def test_an_invalid_spec_is_not_saved(es):
 
 def test_open_before_anything_is_saved_is_not_found(es):
     assert client().get(f"{BASE}/{'a' * 32}").status_code == 404
+
+
+def test_delete_by_owner_removes_dashboard_from_storage(es):
+    c_alice = client(user="alice")
+    saved = c_alice.post(BASE, json=BODY).json()
+    assert saved["id"] in es.docs[dashboards.DASHBOARDS_INDEX]
+
+    res = c_alice.delete(f"{BASE}/{saved['id']}")
+    assert res.status_code == 200
+    assert res.json() == {"status": "deleted", "id": saved["id"]}
+    assert saved["id"] not in es.docs[dashboards.DASHBOARDS_INDEX]
+    assert c_alice.get(f"{BASE}/{saved['id']}").status_code == 404
+
+
+def test_delete_by_different_user_is_forbidden_and_keeps_dashboard(es):
+    c_alice = client(user="alice")
+    c_bob = client(user="bob")
+    saved = c_alice.post(BASE, json=BODY).json()
+    assert saved["id"] in es.docs[dashboards.DASHBOARDS_INDEX]
+
+    # bob attempts to delete alice's dashboard
+    res = c_bob.delete(f"{BASE}/{saved['id']}")
+    assert res.status_code == 403
+    assert res.json() == {"detail": "ไม่มีสิทธิ์ลบแดชบอร์ดนี้"}
+
+    # Assert document is NOT deleted and still intact in storage
+    assert saved["id"] in es.docs[dashboards.DASHBOARDS_INDEX]
+    assert c_alice.get(f"{BASE}/{saved['id']}").status_code == 200
+
+
+def test_delete_by_admin_succeeds_even_if_not_creator(es, monkeypatch):
+    monkeypatch.setenv("ADMIN_USERNAME", "admin_super")
+    c_alice = client(user="alice")
+    c_admin = client(user="admin_super")
+    saved = c_alice.post(BASE, json=BODY).json()
+    assert saved["id"] in es.docs[dashboards.DASHBOARDS_INDEX]
+
+    # admin deletes alice's dashboard
+    res = c_admin.delete(f"{BASE}/{saved['id']}")
+    assert res.status_code == 200
+    assert res.json() == {"status": "deleted", "id": saved["id"]}
+    assert saved["id"] not in es.docs[dashboards.DASHBOARDS_INDEX]
+
+
+def test_delete_nonexistent_returns_404_without_internal_leakage(es):
+    c = client(user="alice")
+    res = c.delete(f"{BASE}/{'f' * 32}")
+    assert res.status_code == 404
+    assert res.json() == {"detail": "ไม่พบแดชบอร์ดนี้"}
+
+
+def test_delete_unowned_dashboard_is_forbidden_for_normal_user_and_allowed_for_admin(es, monkeypatch):
+    monkeypatch.setenv("ADMIN_USERNAME", "admin_super")
+    c_alice = client(user="alice")
+    saved = c_alice.post(BASE, json=BODY).json()
+    dash_id = saved["id"]
+
+    # Simulate legacy or unowned document where created_by is None or empty
+    es.docs[dashboards.DASHBOARDS_INDEX][dash_id]["created_by"] = None
+
+    # Normal user bob must NOT be able to delete an unowned dashboard
+    c_bob = client(user="bob")
+    res_bob = c_bob.delete(f"{BASE}/{dash_id}")
+    assert res_bob.status_code == 403
+    assert res_bob.json() == {"detail": "ไม่มีสิทธิ์ลบแดชบอร์ดนี้"}
+    assert dash_id in es.docs[dashboards.DASHBOARDS_INDEX]
+
+    # Normal user alice (creator, but created_by wiped to None) is also rejected because ownership cannot be proven
+    res_alice = c_alice.delete(f"{BASE}/{dash_id}")
+    assert res_alice.status_code == 403
+    assert dash_id in es.docs[dashboards.DASHBOARDS_INDEX]
+
+    # Admin user CAN delete the unowned dashboard
+    c_admin = client(user="admin_super")
+    res_admin = c_admin.delete(f"{BASE}/{dash_id}")
+    assert res_admin.status_code == 200
+    assert res_admin.json() == {"status": "deleted", "id": dash_id}
+    assert dash_id not in es.docs[dashboards.DASHBOARDS_INDEX]
+
+
+def test_update_by_different_user_is_forbidden_and_keeps_original_content(es):
+    c_alice = client(user="alice")
+    c_bob = client(user="bob")
+    saved = c_alice.post(BASE, json=BODY).json()
+    dash_id = saved["id"]
+
+    # bob attempts to update alice's dashboard
+    res_bob = c_bob.put(f"{BASE}/{dash_id}", json=dict(BODY, name="Defaced by Bob"))
+    assert res_bob.status_code == 403
+    assert res_bob.json() == {"detail": "ไม่มีสิทธิ์แก้ไขแดชบอร์ดนี้"}
+
+    # Verify original document in storage is UNTOUCHED
+    doc_in_storage = es.docs[dashboards.DASHBOARDS_INDEX][dash_id]
+    assert doc_in_storage["name"] == "ยอดขายผู้บริหาร"
+    assert doc_in_storage["created_by"] == "alice"
+
+
+def test_update_by_admin_succeeds_even_if_not_creator(es, monkeypatch):
+    monkeypatch.setenv("ADMIN_USERNAME", "admin_super")
+    c_alice = client(user="alice")
+    c_admin = client(user="admin_super")
+    saved = c_alice.post(BASE, json=BODY).json()
+    dash_id = saved["id"]
+
+    # admin updates alice's dashboard
+    res_admin = c_admin.put(f"{BASE}/{dash_id}", json=dict(BODY, name="Updated by Admin"))
+    assert res_admin.status_code == 200
+    assert res_admin.json()["name"] == "Updated by Admin"
+    assert es.docs[dashboards.DASHBOARDS_INDEX][dash_id]["name"] == "Updated by Admin"
+    assert es.docs[dashboards.DASHBOARDS_INDEX][dash_id]["created_by"] == "alice"
+    assert es.docs[dashboards.DASHBOARDS_INDEX][dash_id]["updated_by"] == "admin_super"
+
+
+def test_update_unowned_dashboard_is_forbidden_for_normal_user_and_allowed_for_admin(es, monkeypatch):
+    monkeypatch.setenv("ADMIN_USERNAME", "admin_super")
+    c_alice = client(user="alice")
+    saved = c_alice.post(BASE, json=BODY).json()
+    dash_id = saved["id"]
+
+    # Simulate legacy or unowned document where created_by is None
+    es.docs[dashboards.DASHBOARDS_INDEX][dash_id]["created_by"] = None
+
+    c_bob = client(user="bob")
+    res_bob = c_bob.put(f"{BASE}/{dash_id}", json=dict(BODY, name="Modified"))
+    assert res_bob.status_code == 403
+    assert res_bob.json() == {"detail": "ไม่มีสิทธิ์แก้ไขแดชบอร์ดนี้"}
+
+    c_admin = client(user="admin_super")
+    res_admin = c_admin.put(f"{BASE}/{dash_id}", json=dict(BODY, name="Fixed by Admin"))
+    assert res_admin.status_code == 200
+    assert res_admin.json()["name"] == "Fixed by Admin"
+
+
+def test_real_session_token_cryptographic_verification(es):
+    app = FastAPI()
+    app.include_router(dashboards.router)
+
+    # 1. Tampered payload
+    valid_token = create_session_token("alice")
+    payload, sig = valid_token.split(".")
+    tampered_token = f"dGFtcGVyZWQ.{sig}"
+    c_tampered = TestClient(app, cookies={SESSION_COOKIE_NAME: tampered_token})
+    assert c_tampered.get(BASE).status_code == 401
+
+    # 2. Tampered signature
+    bad_sig_token = f"{payload}.badsignature1234567890abcdef"
+    c_bad_sig = TestClient(app, cookies={SESSION_COOKIE_NAME: bad_sig_token})
+    assert c_bad_sig.get(BASE).status_code == 401
+
+    # 3. Legitimate signed token for bob cannot delete alice's dashboard
+    c_alice = client(user="alice")
+    saved = c_alice.post(BASE, json=BODY).json()
+
+    c_bob_legit = TestClient(app, cookies={SESSION_COOKIE_NAME: create_session_token("bob")})
+    res = c_bob_legit.delete(f"{BASE}/{saved['id']}")
+    assert res.status_code == 403
+    assert res.json() == {"detail": "ไม่มีสิทธิ์ลบแดชบอร์ดนี้"}

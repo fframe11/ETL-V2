@@ -173,6 +173,21 @@ def list_catalog_tables():
             "latest_at": run.get("latest_at"),
             "pending_proposals": pending.get(name, 0),
         })
+    from .workflow_data import completed_workflow
+    completed = completed_workflow()
+    if completed:
+        entry = next((table for table in tables if table["name"] == completed["name"]), None)
+        if entry is None:
+            entry = {"name": completed["name"], "registered": False, "runs": 1,
+                     "pending_proposals": pending.get(completed["name"], 0)}
+            tables.append(entry)
+        if not entry.get("columns"):
+            spec = completed.get("schema") or {}
+            entry.update(columns=[{"name": name, "type": dtype} for name, dtype in spec.items()],
+                         column_count=len(spec), primary_key=completed.get("primary_key"), date_column=None,
+                         schema_source="workflow_profile")
+        entry["latest_at"] = completed["executed_at"]
+        entry["latest_score"] = completed.get("quality_score")
     tables.sort(key=lambda t: (t["latest_at"] is None, -(_ts(t["latest_at"])), t["name"]))
     return {"tables": tables, "pending_total": sum(pending.values())}
 

@@ -6,9 +6,12 @@ import time
 from datetime import datetime, timezone
 from typing import Optional
 
+import logging
 import requests
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile
 from pydantic import BaseModel
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(
     prefix="/api/v1/pipeline",
@@ -17,7 +20,7 @@ router = APIRouter(
 
 from . import run_registry
 from .auth import require_session, require_session_or_service_key
-from .config import get_es_client, get_http_session
+from .config import get_es_client, get_http_session, get_database_url
 from .ingest_guards import (
     max_upload_bytes,
     read_upload_limited,
@@ -197,9 +200,10 @@ def upload_to_webhdfs(table_name: str, content: bytes, ingest_id: str) -> str:
     hdfs_path = f"{run_registry.raw_ingest_dir(table_name, ingest_id)}/{table_name}.csv"
     max_retries = 5
     retry_delay = 3
+    hdfs_base = os.getenv("HDFS_NAMENODE_URL", "http://namenode:9870").rstrip("/")
     for attempt in range(max_retries):
         try:
-            webhdfs_url = f"http://namenode:9870/webhdfs/v1{hdfs_path}?op=CREATE&overwrite=true&user.name=spark"
+            webhdfs_url = f"{hdfs_base}/webhdfs/v1{hdfs_path}?op=CREATE&overwrite=true&user.name=spark"
             r1 = get_http_session().put(webhdfs_url, allow_redirects=False, timeout=5)
             if r1.status_code != 307:
                 if "SafeModeException" in r1.text or r1.status_code == 403:
@@ -268,6 +272,163 @@ def _registered_primary_key(es, table_name: str):
         return None
 
 
+def _run_autonomous_cloud_ingest(table_name: str, content: bytes, source: str, ingest_id: str, sha: str, es=None) -> dict:
+    """
+    Autonomous Cloud Stream Execution Engine (0-Cost Cloud Migration).
+    Runs when Spark/HDFS containers are offline (Render Free / Neon).
+    Validates data quality, segregates clean/quarantine records, writes
+    audit logs to PostgreSQL (via ES bridge), and persists clean rows into
+    Neon PostgreSQL tables when applicable.
+    """
+    validate_table_name(table_name)
+    es = es if es is not None else get_es_client()
+    run_registry.update_run(es, ingest_id, "RUNNING")
+    start_t = time.time()
+
+    try:
+        reader = csv.reader(io.StringIO(content.decode("utf-8-sig", errors="replace")))
+        headers = next(reader, None)
+        if not headers:
+            run_registry.update_run(es, ingest_id, "FAILED", error="Empty CSV payload")
+            raise HTTPException(status_code=400, detail="Empty CSV payload.")
+
+        norm_headers = [_normalize_col(h) for h in headers]
+        pk_col = _registered_primary_key(es, table_name)
+        pk_indices = []
+        if pk_col and pk_col != "row_hash":
+            keys = [pk_col] if isinstance(pk_col, str) else list(pk_col)
+            for k in keys:
+                norm_k = _normalize_col(k)
+                if norm_k in norm_headers:
+                    pk_indices.append(norm_headers.index(norm_k))
+
+        total_rows = 0
+        clean_rows = []
+        quarantine_rows = []
+        seen_pks = set()
+
+        for row in reader:
+            if not row or len(row) != len(headers):
+                quarantine_rows.append((row, "malformed_row"))
+                total_rows += 1
+                continue
+
+            total_rows += 1
+            is_valid = True
+            reason = ""
+
+            if pk_indices:
+                pk_val = tuple(row[idx] for idx in pk_indices)
+                if any(not v or str(v).strip() == "" for v in pk_val):
+                    is_valid = False
+                    reason = "null_primary_key"
+                elif pk_val in seen_pks:
+                    is_valid = False
+                    reason = "duplicate_primary_key"
+                else:
+                    seen_pks.add(pk_val)
+
+            if is_valid:
+                clean_rows.append(row)
+            else:
+                quarantine_rows.append((row, reason))
+
+        db_url = get_database_url()
+        db_persisted = False
+        if db_url and clean_rows:
+            try:
+                import psycopg2
+                from psycopg2.extras import execute_values
+                conn = psycopg2.connect(db_url, connect_timeout=5)
+                with conn.cursor() as cur:
+                    cur.execute("""
+                        SELECT column_name FROM information_schema.columns
+                        WHERE table_schema = 'public' AND table_name = %s
+                        ORDER BY ordinal_position;
+                    """, (table_name,))
+                    target_cols = [r[0] for r in cur.fetchall()]
+
+                    if target_cols:
+                        col_map = {}
+                        for col_idx, h in enumerate(norm_headers):
+                            for tcol in target_cols:
+                                if _normalize_col(tcol) == h:
+                                    col_map[col_idx] = tcol
+                                    break
+
+                        if col_map:
+                            insert_cols = [col_map[i] for i in sorted(col_map.keys())]
+                            mapped_rows = [[r[i] for i in sorted(col_map.keys())] for r in clean_rows]
+                            cols_sql = ", ".join(f'"{c}"' for c in insert_cols)
+                            batch_sz = 5000
+                            for b_idx in range(0, len(mapped_rows), batch_sz):
+                                batch = mapped_rows[b_idx:b_idx + batch_sz]
+                                insert_query = f'INSERT INTO public."{table_name}" ({cols_sql}) VALUES %s ON CONFLICT DO NOTHING;'
+                                execute_values(cur, insert_query, batch)
+                            conn.commit()
+                            db_persisted = True
+                conn.close()
+            except Exception as db_err:
+                logger.warning("Cloud PostgreSQL persistence failed for table '%s': %s", table_name, db_err)
+
+        duration = round(time.time() - start_t, 2)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        run_id = f"run_{ingest_id}"
+
+        pipeline_doc = {
+            "run_id": run_id,
+            "table_name": table_name,
+            "state": "success" if clean_rows else "quarantined",
+            "timestamp": now_iso,
+            "duration_seconds": duration,
+            "rows_processed": total_rows,
+            "rows_clean": len(clean_rows),
+            "rows_quarantined": len(quarantine_rows),
+            "engine": "autonomous_cloud_stream"
+        }
+        es.index(index="sdoqap_pipeline_runs", id=run_id, document=pipeline_doc)
+
+        quality_doc = {
+            "run_id": run_id,
+            "table_name": table_name,
+            "timestamp": now_iso,
+            "pk_check_passed": (len(quarantine_rows) == 0),
+            "quarantined_count": len(quarantine_rows),
+            "clean_count": len(clean_rows),
+            "quality_score_pct": round((len(clean_rows) / total_rows) * 100.0, 2) if total_rows else 100.0
+        }
+        es.index(index="sdoqap_quality_runs", id=f"quality_{run_id}", document=quality_doc)
+
+        run_registry.update_run(
+            es, ingest_id, "SUCCEEDED",
+            rows_processed=total_rows,
+            rows_clean=len(clean_rows),
+            rows_quarantined=len(quarantine_rows),
+            duration_seconds=duration,
+            db_persisted=db_persisted
+        )
+
+        return {
+            "status": "queued",
+            "ingest_id": ingest_id,
+            "run_state": "SUCCEEDED",
+            "spark_triggered": False,
+            "autonomous_cloud_engine": True,
+            "rows_processed": total_rows,
+            "rows_clean": len(clean_rows),
+            "rows_quarantined": len(quarantine_rows),
+            "duration_seconds": duration,
+            "db_persisted": db_persisted,
+            "message": f"Autonomous Cloud Engine completed processing for '{table_name}': {len(clean_rows)} clean rows accepted, {len(quarantine_rows)} quarantined in {duration}s."
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        run_registry.update_run(es, ingest_id, "FAILED", error=str(e))
+        logger.exception("Autonomous cloud ingestion error: %s", e)
+        raise HTTPException(status_code=500, detail=f"Autonomous cloud engine error: {str(e)}")
+
+
 def land_and_queue(table_name: str, content: bytes, source: str, es=None) -> dict:
     """Extraction -> raw landing -> run registry -> trigger (activity diagram 4.3)."""
     es = es if es is not None else get_es_client()
@@ -286,21 +447,32 @@ def land_and_queue(table_name: str, content: bytes, source: str, es=None) -> dic
     if missing:
         raise HTTPException(status_code=400, detail=f"File is missing primary key column(s) {missing} registered for '{table_name}'.")
     ingest_id = run_registry.new_ingest_id()
-    upload_to_webhdfs(table_name, content, ingest_id)
-    run_registry.create_run(es, table_name, ingest_id, sha, source, len(content))
+
+    hdfs_ok = False
     try:
-        daemon = trigger_spark_job(table_name, ingest_id)
-    except HTTPException as exc:
-        run_registry.update_run(es, ingest_id, "TRIGGER_FAILED", error=str(exc.detail))
-        raise
-    return {
-        "status": "queued",
-        "ingest_id": ingest_id,
-        "run_state": "QUEUED",
-        "spark_triggered": True,
-        "daemon_status": daemon.get("status"),
-        "message": f"Data landed in HDFS for '{table_name}' and queued for the quality check (ingest {ingest_id}).",
-    }
+        upload_to_webhdfs(table_name, content, ingest_id)
+        hdfs_ok = True
+    except Exception as hdfs_err:
+        logger.info("HDFS upload unavailable (%s). Activating Cloud Autonomous Storage.", hdfs_err)
+
+    run_registry.create_run(es, table_name, ingest_id, sha, source, len(content))
+
+    if hdfs_ok:
+        try:
+            daemon = trigger_spark_job(table_name, ingest_id)
+            return {
+                "status": "queued",
+                "ingest_id": ingest_id,
+                "run_state": "QUEUED",
+                "spark_triggered": True,
+                "daemon_status": daemon.get("status"),
+                "message": f"Data landed in HDFS for '{table_name}' and queued for the quality check (ingest {ingest_id}).",
+            }
+        except HTTPException as exc:
+            run_registry.update_run(es, ingest_id, "TRIGGER_FAILED", error=str(exc.detail))
+            raise
+
+    return _run_autonomous_cloud_ingest(table_name, content, source, ingest_id, sha, es)
 
 
 @router.get("/runs/{ingest_id}")
@@ -573,6 +745,7 @@ class RdbmsIngestPayload(BaseModel):
     password: str
     database: str
     query: str
+    sslmode: Optional[str] = None
 
 @router.post("/ingest/rdbms", status_code=202)
 def ingest_rdbms(payload: RdbmsIngestPayload, response: Response, _user: str = Depends(require_session_or_service_key)):
@@ -590,15 +763,29 @@ def ingest_rdbms(payload: RdbmsIngestPayload, response: Response, _user: str = D
     import psycopg2
 
     def connect():
-        return psycopg2.connect(host=payload.host, port=payload.port, user=payload.username,
-                                password=payload.password, database=payload.database, connect_timeout=3)
+        sslmode = payload.sslmode or os.getenv("POSTGRES_SSLMODE") or ("require" if "neon.tech" in payload.host else None)
+        conn_kwargs = {
+            "host": payload.host,
+            "port": payload.port,
+            "user": payload.username,
+            "password": payload.password,
+            "database": payload.database,
+            "connect_timeout": 5
+        }
+        if sslmode:
+            conn_kwargs["sslmode"] = sslmode
+        return psycopg2.connect(**conn_kwargs)
 
     try:
         colnames, rows = run_readonly_query(connect, payload.query, max_rows=int(os.getenv("RDBMS_MAX_ROWS", "1000000")))
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"PostgreSQL fetch failed: {str(e)}")
+        logger.warning("PostgreSQL ingestion failed for table '%s': %s", table_name, type(e).__name__)
+        raise HTTPException(
+            status_code=502,
+            detail="PostgreSQL fetch failed: database is unreachable, authentication failed, or query execution error."
+        )
     if not rows:
         raise HTTPException(status_code=400, detail="Query executed successfully but returned no rows to ingest.")
 

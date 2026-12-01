@@ -455,3 +455,22 @@ def test_the_refine_prompt_lists_what_the_dashboard_still_lacks(groq):
     assert "never apply a suggested change the instruction did not ask for" in system["content"]
     for value in ("SECRET-CUSTOMER", "North", "South", "East"):
         assert value not in json.dumps([system, user], ensure_ascii=False)
+
+
+def test_generate_spec_with_one_row_dataset_warns_transparently(groq):
+    one_row_profile = dict(PROFILE, rows=1)
+    groq(json.dumps(LLM_SPEC, ensure_ascii=False))
+    res = dashboard_llm.generate_spec("sales_records", one_row_profile, "ยอดขายรายเดือน", "business")
+    assert any("มีเพียง 1 แถว" in w for w in res["warnings"])
+
+
+def test_validate_spec_preserves_insights():
+    raw_with_insights = dict(LLM_SPEC, insights="วิเคราะห์แล้วพบว่ายอดขายรายภูมิภาคมีความสมดุล")
+    spec, _ = validate_spec(raw_with_insights, PROFILE)
+    assert spec["insights"] == "วิเคราะห์แล้วพบว่ายอดขายรายภูมิภาคมีความสมดุล"
+
+
+def test_fallback_spec_includes_insights():
+    spec = dashboard_llm.fallback_spec(PROFILE, "ยอดขาย", "business")
+    assert "insights" in spec
+    assert len(spec["insights"]) > 0
